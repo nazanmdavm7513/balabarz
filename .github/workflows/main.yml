@@ -1,0 +1,308 @@
+name: Auto Ad Viewer
+
+on:
+  # زمان‌بندی: دو بار در روز
+  # ساعت 12 ظهر ایران = 08:30 UTC
+  # ساعت 12 شب ایران = 20:30 UTC
+  schedule:
+  # شنبه
+    - cron: "1 1 * * 6"
+    - cron: "25 20 * * 6"
+
+  # یکشنبه
+    - cron: "37 2 * * 0"
+    - cron: "8 19 * * 0"
+
+  # دوشنبه
+    - cron: "22 10 * * 1"
+    - cron: "1 23 * * 1"
+
+  # سه‌شنبه
+    - cron: "45 8 * * 2"
+    - cron: "30 18 * * 2"
+
+  # چهارشنبه
+    - cron: "55 8 * * 3"
+    - cron: "41 20 * * 3"
+
+  # پنجشنبه
+    - cron: "28 11 * * 4"
+    - cron: "11 2 * * 5"   # بامداد جمعه
+
+  # جمعه
+    - cron: "7 14 * * 5"
+    - cron: "50 1 * * 6"   # بامداد شنبه
+
+    
+  # امکان اجرای دستی
+  workflow_dispatch:
+
+jobs:
+  run-ad-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20  # بستن خودکار بعد از 20 دقیقه
+    
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Create project files
+        run: |
+          # ایجاد package.json
+          cat > package.json << 'EOF'
+          {
+            "name": "auto-ad-viewer",
+            "version": "1.0.0",
+            "description": "Automated ad viewer bot",
+            "main": "index.js",
+            "scripts": {
+              "start": "node index.js"
+            },
+            "dependencies": {
+              "playwright": "^1.40.0",
+              "@google/generative-ai": "^0.21.0",
+              "undici": "^6.0.0"
+            }
+          }
+          EOF
+
+          # ایجاد cookies.json از secret
+          echo '${{ secrets.COOKIES_JSON }}' > cookies.json
+
+          # ایجاد فایل اصلی index.js
+          cat > index.js << 'EOFJS'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          const { GoogleGenerativeAI } = require("@google/generative-ai");
+          const { setGlobalDispatcher, ProxyAgent } = require("undici");
+
+          // دریافت متغیرهای محیطی
+          const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+          const USE_PROXY = process.env.USE_PROXY === 'true';
+
+          // تنظیم پروکسی اگر فعال باشد
+          if (USE_PROXY) {
+              const proxyUrl = 'http://mtqggzas:25otjuhepz57@142.111.48.253:7030';
+              const dispatcher = new ProxyAgent(proxyUrl);
+              setGlobalDispatcher(dispatcher);
+              console.log('پروکسی برای جمینای فعال شد.');
+          }
+
+          // بررسی وجود کلید API
+          if (!GEMINI_API_KEY) {
+              console.error('خطا: کلید API جمینای یافت نشد.');
+              process.exit(1);
+          }
+
+          const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
+
+          async function run() {
+              console.log('محیط اجرا: GitHub Actions');
+              console.log('حالت مرورگر: Headless');
+              
+              const browser = await chromium.launch({ headless: true });
+              const context = await browser.newContext();
+
+              // خواندن و تنظیم کوکی‌ها
+              try {
+                  const cookiesString = fs.readFileSync('cookies.json', 'utf8');
+                  const cookies = JSON.parse(cookiesString).map(cookie => {
+                      if (cookie.sameSite === null) cookie.sameSite = "Lax";
+                      return cookie;
+                  });
+                  await context.addCookies(cookies);
+                  console.log('کوکی‌ها با موفقیت بارگذاری شدند.');
+              } catch (error) {
+                  console.error('خطا در خواندن فایل cookies.json:', error);
+                  await browser.close();
+                  process.exit(1);
+              }
+
+              const page = await context.newPage();
+
+              // ورود به سایت
+              console.log('در حال رفتن به صفحه اصلی...');
+              await page.goto('https://www.you-cubez.com/', { waitUntil: 'domcontentloaded' });
+
+              // رفتن به صفحه تبلیغات
+              console.log('در حال رفتن به صفحه تبلیغات...');
+              await page.goto('https://www.you-cubez.com/ptc_ads.php', { waitUntil: 'domcontentloaded' });
+
+              // پردازش تبلیغات
+              await processAds(page, context);
+              
+              console.log('عملیات انجام شد. مرورگر بسته می‌شود.');
+              await browser.close();
+          }
+
+          async function processAds(mainPage, context) {
+              let adCount = 0;
+              
+              while (true) {
+                  console.log(`\n--- بررسی تبلیغ شماره ${adCount + 1} ---`);
+                  
+                  const adLink = mainPage.locator('.thumb-info-content a').first();
+                  const adExists = await adLink.count() > 0;
+                  
+                  if (!adExists) {
+                      console.log('✓ تمام تبلیغات پردازش شدند!');
+                      break;
+                  }
+                  
+                  console.log('تبلیغ پیدا شد. در حال کلیک...');
+                  
+                  const adPromise = context.waitForEvent('page');
+                  await adLink.click();
+                  const adPage = await adPromise;
+                  await adPage.waitForLoadState('domcontentloaded');
+                  console.log('تب جدید باز شد.');
+                  
+                  const success = await handleAdPage(adPage);
+                  
+                  if (success) {
+                      console.log('✓ تبلیغ با موفقیت پردازش شد.');
+                      adCount++;
+                  } else {
+                      console.log('✗ خطا در پردازش تبلیغ.');
+                  }
+                  
+                  console.log('در حال بستن تب تبلیغ...');
+                  await adPage.close();
+                  
+                  console.log('در حال رفرش صفحه اصلی...');
+                  await mainPage.reload({ waitUntil: 'domcontentloaded' });
+                  await mainPage.waitForTimeout(2000);
+              }
+              
+              console.log(`\n🎉 کل تبلیغات پردازش شده: ${adCount}`);
+          }
+
+          async function handleAdPage(adPage) {
+              try {
+                  const captchaExists = await adPage.locator('img[src*="captcha.php"]').count() > 0;
+                  const botCheckExists = await adPage.locator('input[name="submit"][value*="REAL"]').count() > 0;
+                  
+                  if (captchaExists) {
+                      console.log('→ کپچا شناسایی شد.');
+                      const captchaResolved = await handleCaptcha(adPage);
+                      if (!captchaResolved) return false;
+                  } else if (botCheckExists) {
+                      console.log('→ دکمه "I am REAL!" شناسایی شد.');
+                      await adPage.click('input[name="submit"][value*="REAL"]');
+                      await adPage.waitForLoadState('domcontentloaded');
+                      console.log('✓ دکمه "I am REAL!" کلیک شد.');
+                  } else {
+                      console.log('→ کپچا یا bot check یافت نشد. ادامه...');
+                  }
+                  
+                  console.log('در حال انتظار برای دکمه "Click Me Now!"...');
+                  
+                  try {
+                      await adPage.waitForSelector('input[name="submit_com"].button', { 
+                          timeout: 45000,
+                          state: 'visible'
+                      });
+                      
+                      console.log('✓ دکمه "Click Me Now!" ظاهر شد.');
+                      await adPage.waitForTimeout(2500);
+                      await adPage.click('input[name="submit_com"].button');
+                      console.log('✓ دکمه "Click Me Now!" کلیک شد.');
+                      await adPage.waitForTimeout(5000);
+                      
+                      return true;
+                  } catch (e) {
+                      console.log('✗ دکمه "Click Me Now!" ظاهر نشد (Timeout).');
+                      return false;
+                  }
+              } catch (error) {
+                  console.error('خطا در پردازش صفحه تبلیغ:', error.message);
+                  return false;
+              }
+          }
+
+          async function handleCaptcha(adPage) {
+              try {
+                  const captchaElement = adPage.locator('img[src*="captcha.php"]');
+                  
+                  console.log('در حال عکس گرفتن از کپچا...');
+                  const captchaPath = 'captcha.png';
+                  await captchaElement.screenshot({ path: captchaPath });
+                  
+                  console.log('در حال ارسال به جمینای...');
+                  const captchaText = await solveCaptchaWithGemini(captchaPath);
+                  
+                  if (!captchaText) {
+                      console.log('✗ جمینای نتوانست کپچا را حل کند.');
+                      return false;
+                  }
+                  
+                  console.log('متن دریافتی از جمینای:', captchaText);
+                  const cleanText = captchaText.replace(/[^a-zA-Z0-9]/g, '');
+                  console.log('متن تمیز شده:', cleanText);
+                  
+                  await adPage.fill('input[name="Code"]', cleanText);
+                  await adPage.click('input[name="submit"]');
+                  await adPage.waitForLoadState('domcontentloaded');
+                  
+                  console.log('✓ کپچا ارسال شد.');
+                  return true;
+              } catch (error) {
+                  console.error('خطا در حل کپچا:', error.message);
+                  return false;
+              }
+          }
+
+          async function solveCaptchaWithGemini(imagePath) {
+              try {
+                  const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash" });
+                  
+                  const imageBuffer = fs.readFileSync(imagePath);
+                  const imageBase64 = imageBuffer.toString('base64');
+
+                  const prompt = "Strictly output ONLY the alphanumeric text found in this CAPTCHA image. No introductions, no explanations, no markdown, no spaces. Just the raw characters.";
+
+                  const result = await model.generateContent([
+                      prompt,
+                      {
+                          inlineData: {
+                              data: imageBase64,
+                              mimeType: "image/png",
+                          },
+                      },
+                  ]);
+
+                  const response = await result.response;
+                  return response.text().trim();
+              } catch (error) {
+                  console.error('خطا در ارتباط با جمینای:', error);
+                  return null;
+              }
+          }
+
+          run().catch(err => {
+              console.error('خطای کلی:', err);
+              process.exit(1);
+          });
+          EOFJS
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Run ad automation
+        run: node index.js
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          USE_PROXY: ${{ secrets.USE_PROXY }}
+
+      - name: Upload screenshot artifacts (if any)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-${{ github.run_number }}
+          path: '*.png'
+          if-no-files-found: ignore
